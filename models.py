@@ -1,5 +1,5 @@
 from datetime import datetime,timezone
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Boolean, Float
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Boolean, Float, Index
 from database import Base
 
 class Monitor(Base):
@@ -20,6 +20,9 @@ class CheckLog(Base):
     response_time_ms=Column(Float, nullable=True) 
     error_type=Column(String, nullable=True)
     checked_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    __table_args__ = (
+        Index("ix_check_logs_monitor_id_checked_at", "monitor_id", "checked_at"),
+    )
 
 class Incident(Base):
     __tablename__ = "incidents"
