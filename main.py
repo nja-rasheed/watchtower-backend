@@ -139,7 +139,7 @@ def get_all_monitor_stats(db: Session, user_id: uuid):
 
         start = time.perf_counter()
         rows = query.all()
-        print(f"DB query took: {time.perf_counter() - start:.3f}s")
+        print(f"DB query took for query.all(): {time.perf_counter() - start:.3f}s")
         result = []
         for monitor, total_checks, uptime_pct, avg_ms, is_up in rows:
             if is_up is None:
@@ -180,7 +180,9 @@ def add_url(payload: Url, db: Session = Depends(get_db), user_id: uuid.UUID = De
 
 @app.get("/urls")
 def get_urls(db:Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    start = time.perf_counter()
     results = get_all_monitor_stats(db, user_id)
+    print(f"DB query took for overall get urls: {time.perf_counter() - start:.3f}s")
     return results
 
 @app.post("/checkurl/{url_id}")
@@ -192,22 +194,27 @@ def check_url(url_id: int, db:Session = Depends(get_db), user_id: uuid.UUID = De
     db.add(new_checklog)
     db.commit()
     db.refresh(new_checklog)
-    print(f"DB query took: {time.perf_counter() - start:.3f}s")
+    print(f"DB query took for checking monitor: {time.perf_counter() - start:.3f}s")
     return new_checklog
 
 @app.get("/urls/{url_id}")
 def get_individual_monitor(url_id: int, db: Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    start = time.perf_counter()
     monitor = check_monitor_exist(db, url_id, user_id)
+    print(f"DB query took for getting one monitor: {time.perf_counter() - start:.3f}s")
     return monitor
 
 @app.get("/urls/{url_id}/logs")
 def check_log(url_id:int, db:Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    start = time.perf_counter()
     check_monitor_id_exist(db,url_id, user_id)
     logs = db.query(CheckLog).filter(CheckLog.monitor_id == url_id).order_by(desc(CheckLog.checked_at)).limit(20).all()
+    print(f"DB query took for getting logs: {time.perf_counter() - start:.3f}s")
     return logs
 
 @app.patch("/url/{url_id}")
 def update_monitor(url_id:int, payload: Url, db:Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    start = time.perf_counter()
     monitor = check_monitor_exist(db, url_id, user_id)
     monitor.name = payload.name
     monitor.url = str(payload.url)
@@ -215,15 +222,19 @@ def update_monitor(url_id:int, payload: Url, db:Session = Depends(get_db), user_
 
     db.commit()
     db.refresh(monitor)
+    print(f"DB query took for updating monitor: {time.perf_counter() - start:.3f}s")
     return monitor
 
 @app.delete("/url/{url_id}")
 def delete_url(url_id:int, db: Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+
     message = ""
     try:
+        start = time.perf_counter()
         monitor = check_monitor_exist(db, url_id, user_id)
         db.delete(monitor)
         db.commit()
+        print(f"DB query took for deleting monitor: {time.perf_counter() - start:.3f}s")
         message = "Deleted Successfully!"
     except SQLAlchemyError as e:
         db.rollback()
@@ -233,12 +244,16 @@ def delete_url(url_id:int, db: Session = Depends(get_db), user_id: uuid.UUID = D
 
 @app.get("/urls/{url_id}/stats")
 def getStats(url_id:int, db: Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    start = time.perf_counter()
     check_monitor_id_exist(db, url_id, user_id)
     stats = get_stats(db, url_id)
+    print(f"DB query took for getting stats for a monitor: {time.perf_counter() - start:.3f}s")
     return stats
 
 @app.get("/urls/{url_id}/incidents")
 def get_incidents(url_id:int, db: Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    start = time.perf_counter()
     check_monitor_id_exist(db, url_id, user_id)
     incidents = db.query(Incident).filter(Incident.monitor_id == url_id).order_by(desc(Incident.incident_time)).limit(20).all()
+    print(f"DB query took for getting incidents: {time.perf_counter() - start:.3f}s")
     return incidents
