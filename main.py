@@ -9,8 +9,11 @@ from probe import check_website, CheckResult
 from database import engine, Base, get_db, sessionLocal
 from models import Monitor, CheckLog, Incident
 
+from auth import get_current_user_id
+
 import os
 import time
+import uuid
 
 Base.metadata.create_all(bind=engine)
 class Url(BaseModel):
@@ -34,8 +37,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-def check_monitor_exist(db, url_id) -> Monitor:
-    monitor = db.query(Monitor).filter(Monitor.id == url_id).first()
+def check_monitor_exist(db, url_id, user_id) -> Monitor:
+    monitor = (
+        db.query(Monitor)
+        .filter(Monitor.id == url_id, Monitor.user_id == user_id)
+        .first()
+    )
     if not monitor:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -43,37 +50,53 @@ def check_monitor_exist(db, url_id) -> Monitor:
         )
     return monitor
 
-def check_monitor_id_exist(db, url_id) -> bool:
-    monitor_id = db.query(Monitor.id).filter(Monitor.id == url_id).first()
+def check_monitor_id_exist(db, url_id, user_id) -> bool:
+    monitor_id = db.query(Monitor.id, Monitor.user_id).filter(Monitor.id == url_id, Monitor.user_id == user_id).first()
     if not monitor_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Monitor with id {url_id} not found",
         )
 
-def get_stats(db: Session,monitor_id):
+def get_stats(db: Session, monitor_id: int):
     try:
-        is_up = (
+        latest_is_up_subq = (
             db.query(CheckLog.is_up)
             .filter(CheckLog.monitor_id == monitor_id)
             .order_by(CheckLog.checked_at.desc())
             .limit(1)
-            .scalar()
+            .scalar_subquery()
         )
-        if(is_up == None):
-            current_status = "UP"
-        else:
-            current_status = "UP" if is_up else "DOWN"
 
-        total_checks, uptime_percentage, avg_response_time_ms = db.query(func.count(CheckLog.id), func.avg(case((CheckLog.is_up == True, 100.0), else_=0.0)), func.avg(CheckLog.response_time_ms)).filter(CheckLog.monitor_id == monitor_id).one()
+        total_checks, uptime_percentage, avg_response_time_ms, is_up = (
+            db.query(
+                func.count(CheckLog.id),
+                func.avg(case((CheckLog.is_up == True, 100.0), else_=0.0)),
+                func.avg(CheckLog.response_time_ms),
+                latest_is_up_subq,
+            )
+            .filter(CheckLog.monitor_id == monitor_id)
+            .one()
+        )
+
+        current_status = "UNKNOWN" if is_up is None else ("UP" if is_up else "DOWN")
+
+        return {
+            "monitor_id": monitor_id,
+            "stats": {
+                "total_checks": total_checks or 0,
+                "uptime_percentage": round(uptime_percentage, 2) if uptime_percentage is not None else 0.0,
+                "avg_response_time_ms": round(avg_response_time_ms, 2) if avg_response_time_ms is not None else 0.0,
+                "current_status": current_status,
+            },
+        }
     except Exception as e:
-            print(f"Error occurred while getting stats for monitor {monitor_id}: {e}")
-            return
-        
-    return {"monitor_id": monitor_id, "stats": {"total_checks": total_checks, "uptime_percentage": round(uptime_percentage, 2) if uptime_percentage is not None else 0.0, "avg_response_time_ms": round(avg_response_time_ms,2) if avg_response_time_ms is not None else 0.0, "current_status": current_status}}
+        print(f"Error occurred while getting stats for monitor {monitor_id}: {e}")
+        return None
 
-def get_all_monitor_stats(db: Session):
+def get_all_monitor_stats(db: Session, user_id: uuid):
     try:
+        #change the stats getting from getting stats of monitors of all users to getting for that particular user's monitor
         stats_subq = (
             db.query(
                 CheckLog.monitor_id,
@@ -110,6 +133,7 @@ def get_all_monitor_stats(db: Session):
                     latest_log_subq.c.checked_at == stats_subq.c.last_checked_at,
                 ),
             )
+            .filter(Monitor.user_id == user_id)
         )
 
 
@@ -141,15 +165,13 @@ def get_all_monitor_stats(db: Session):
         )
 
 
-
-
 @app.get("/")
 def health_check():
     return {"status": "online"}
 
 @app.post("/addurl", status_code=status.HTTP_201_CREATED)
-def add_url(payload: Url, db: Session = Depends(get_db)):
-    new_monitor = Monitor(name=payload.name, url=str(payload.url), interval_check_time=payload.interval_check_time)
+def add_url(payload: Url, db: Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    new_monitor = Monitor(user_id=user_id, name=payload.name, url=str(payload.url), interval_check_time=payload.interval_check_time)
     db.add(new_monitor)
     db.commit()
     db.refresh(new_monitor)
@@ -157,34 +179,36 @@ def add_url(payload: Url, db: Session = Depends(get_db)):
 
 
 @app.get("/urls")
-def get_urls(db:Session = Depends(get_db)):
-    results = get_all_monitor_stats(db)
+def get_urls(db:Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    results = get_all_monitor_stats(db, user_id)
     return results
 
 @app.post("/checkurl/{url_id}")
-def check_url(url_id: int, db:Session = Depends(get_db)):
-    monitor = check_monitor_exist(db, url_id)
+def check_url(url_id: int, db:Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    start = time.perf_counter()
+    monitor = check_monitor_exist(db, url_id, user_id)
     result: CheckResult = check_website(monitor.url)
     new_checklog = CheckLog(monitor_id=monitor.id, is_up=result.is_up, status_code=result.status_code, response_time_ms=result.response_time_ms, error_type=result.error_type, checked_at=result.checked_at)
     db.add(new_checklog)
     db.commit()
     db.refresh(new_checklog)
+    print(f"DB query took: {time.perf_counter() - start:.3f}s")
     return new_checklog
 
 @app.get("/urls/{url_id}")
-def get_individual_monitor(url_id: int, db: Session = Depends(get_db)):
-    monitor = check_monitor_exist(db, url_id)
+def get_individual_monitor(url_id: int, db: Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    monitor = check_monitor_exist(db, url_id, user_id)
     return monitor
 
 @app.get("/urls/{url_id}/logs")
-def check_log(url_id:int, db:Session = Depends(get_db)):
-    check_monitor_id_exist(db,url_id)
+def check_log(url_id:int, db:Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    check_monitor_id_exist(db,url_id, user_id)
     logs = db.query(CheckLog).filter(CheckLog.monitor_id == url_id).order_by(desc(CheckLog.checked_at)).limit(20).all()
     return logs
 
 @app.patch("/url/{url_id}")
-def update_monitor(url_id:int, payload: Url, db:Session = Depends(get_db)):
-    monitor = check_monitor_exist(db, url_id)
+def update_monitor(url_id:int, payload: Url, db:Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    monitor = check_monitor_exist(db, url_id, user_id)
     monitor.name = payload.name
     monitor.url = str(payload.url)
     monitor.interval_check_time = payload.interval_check_time
@@ -194,10 +218,10 @@ def update_monitor(url_id:int, payload: Url, db:Session = Depends(get_db)):
     return monitor
 
 @app.delete("/url/{url_id}")
-def delete_url(url_id:int, db: Session = Depends(get_db)):
+def delete_url(url_id:int, db: Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
     message = ""
     try:
-        monitor = check_monitor_exist(db, url_id)
+        monitor = check_monitor_exist(db, url_id, user_id)
         db.delete(monitor)
         db.commit()
         message = "Deleted Successfully!"
@@ -208,13 +232,13 @@ def delete_url(url_id:int, db: Session = Depends(get_db)):
 
 
 @app.get("/urls/{url_id}/stats")
-def getStats(url_id:int, db: Session = Depends(get_db)):
-    check_monitor_id_exist(db, url_id)
+def getStats(url_id:int, db: Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    check_monitor_id_exist(db, url_id, user_id)
     stats = get_stats(db, url_id)
     return stats
 
 @app.get("/urls/{url_id}/incidents")
-def get_incidents(url_id:int, db: Session = Depends(get_db)):
-    check_monitor_id_exist(db, url_id)
+def get_incidents(url_id:int, db: Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
+    check_monitor_id_exist(db, url_id, user_id)
     incidents = db.query(Incident).filter(Incident.monitor_id == url_id).order_by(desc(Incident.incident_time)).limit(20).all()
     return incidents

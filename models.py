@@ -1,10 +1,12 @@
 from datetime import datetime,timezone
+from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Boolean, Float, Index
 from database import Base
 
 class Monitor(Base):
     __tablename__="monitors"
 
+    user_id = Column(UUID(as_uuid=True), nullable=False, index=True)
     id=Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=False)
     url = Column(String, nullable=False)
@@ -13,6 +15,7 @@ class Monitor(Base):
 
 class CheckLog(Base):
     __tablename__ = "checklogs"
+
     id=Column(Integer, primary_key=True, index=True)
     monitor_id = Column(Integer, ForeignKey("monitors.id", ondelete="CASCADE"), nullable=False, index=True)
     is_up=Column(Boolean, nullable=False)
@@ -26,6 +29,7 @@ class CheckLog(Base):
 
 class Incident(Base):
     __tablename__ = "incidents"
+
     id=Column(Integer, primary_key=True, index=True)
     monitor_id = Column(Integer, ForeignKey("monitors.id", ondelete="CASCADE"), nullable=False, index=True)
     checklog_id = Column(Integer, ForeignKey("checklogs.id", ondelete="CASCADE"), nullable=False, index=True)
