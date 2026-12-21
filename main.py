@@ -4,16 +4,20 @@ from pydantic import BaseModel, HttpUrl, Field
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import desc, func, case, and_
+from contextlib import asynccontextmanager
 
 from probe import check_website, CheckResult
 from database import engine, Base, get_db, sessionLocal
 from models import Monitor, CheckLog, Incident
 
+
 from auth import get_current_user_id
+from redis_client import redis_client
 
 import os
 import time
 import uuid
+import json
 
 Base.metadata.create_all(bind=engine)
 class Url(BaseModel):
@@ -21,7 +25,14 @@ class Url(BaseModel):
     url:HttpUrl
     interval_check_time: float = Field(default=60.0, ge=10.0)
 
-app = FastAPI(title="WatchTower", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+  # redis_client is already ready when imported
+  yield
+  # Cleanly close the connection when FastAPI stops
+  redis_client.close()
+
+app = FastAPI(title="WatchTower", version="1.0.0", lifespan=lifespan)
 
 frontend_url = os.getenv("FRONTEND_URL", "http://localhost:3000")
 origins = [
@@ -94,8 +105,21 @@ def get_stats(db: Session, monitor_id: int):
         print(f"Error occurred while getting stats for monitor {monitor_id}: {e}")
         return None
 
-def get_all_monitor_stats(db: Session, user_id: uuid):
+def get_all_monitor_stats(db: Session, user_id: uuid.UUID):
     try:
+        start_redis_time = time.perf_counter()
+        key = f"monitor_stats:{user_id}"
+        saved_value = None
+        try:
+            saved_value = redis_client.get(key)
+        except Exception as e:
+            print(f"Redis GET failed: {e}")
+        if(saved_value):
+            return {
+                "message": "From Redis",
+                "data": json.loads(saved_value)
+            }
+        print(f"Time took to get redis value: {time.perf_counter() - start_redis_time}")
         #change the stats getting from getting stats of monitors of all users to getting for that particular user's monitor
         stats_subq = (
             db.query(
@@ -153,11 +177,20 @@ def get_all_monitor_stats(db: Session, user_id: uuid):
                 "url": monitor.url,
                 "interval_check_time": monitor.interval_check_time,
                 "stats": {"total_checks": total_checks or 0,
-                "uptime_percentage": round(uptime_pct, 2) if uptime_pct is not None else 0.0,
-                "avg_response_time_ms": round(avg_ms, 2) if avg_ms is not None else 0.0,
+                "uptime_percentage": round(float(uptime_pct), 2) if uptime_pct is not None else 0.0,
+                "avg_response_time_ms": round(float(avg_ms), 2) if avg_ms is not None else 0.0,
                 "current_status": current_status,}
             })
-        return result
+        set_redis_time = time.perf_counter()
+        try:
+            redis_client.set(key, json.dumps(result), ex=30)
+        except Exception as e:
+             print(f"Redis set failed: {e}")
+        print(f"Time took to set redis value: {time.perf_counter() - set_redis_time}")
+        return {
+            "message": "From DB",
+            "data": result
+            }
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -175,6 +208,10 @@ def add_url(payload: Url, db: Session = Depends(get_db), user_id: uuid.UUID = De
     db.add(new_monitor)
     db.commit()
     db.refresh(new_monitor)
+    try:
+        redis_client.delete(f"monitor_stats:{user_id}")
+    except Exception as redis_err:
+        print(f"Redis DELETE failed: {redis_err}")
     return {"id": new_monitor.id, "name": new_monitor.name, "url": new_monitor.url, "interval_check_time": new_monitor.interval_check_time}
 
 
@@ -183,7 +220,7 @@ def get_urls(db:Session = Depends(get_db), user_id: uuid.UUID = Depends(get_curr
     start = time.perf_counter()
     results = get_all_monitor_stats(db, user_id)
     print(f"DB query took for overall get urls: {time.perf_counter() - start:.3f}s")
-    return results
+    return results["data"]
 
 @app.post("/checkurl/{url_id}")
 def check_url(url_id: int, db:Session = Depends(get_db), user_id: uuid.UUID = Depends(get_current_user_id)):
@@ -194,6 +231,10 @@ def check_url(url_id: int, db:Session = Depends(get_db), user_id: uuid.UUID = De
     db.add(new_checklog)
     db.commit()
     db.refresh(new_checklog)
+    try:
+        redis_client.delete(f"monitor_stats:{user_id}")
+    except Exception as redis_err:
+        print(f"Redis DELETE failed: {redis_err}")
     print(f"DB query took for checking monitor: {time.perf_counter() - start:.3f}s")
     return new_checklog
 
@@ -222,6 +263,11 @@ def update_monitor(url_id:int, payload: Url, db:Session = Depends(get_db), user_
 
     db.commit()
     db.refresh(monitor)
+    try:
+        redis_client.delete(f"monitor_stats:{user_id}")
+    except Exception as redis_err:
+        print(f"Redis DELETE failed: {redis_err}")
+
     print(f"DB query took for updating monitor: {time.perf_counter() - start:.3f}s")
     return monitor
 
@@ -234,6 +280,10 @@ def delete_url(url_id:int, db: Session = Depends(get_db), user_id: uuid.UUID = D
         monitor = check_monitor_exist(db, url_id, user_id)
         db.delete(monitor)
         db.commit()
+        try:
+            redis_client.delete(f"monitor_stats:{user_id}")
+        except Exception as redis_err:
+            print(f"Redis DELETE failed: {redis_err}")
         print(f"DB query took for deleting monitor: {time.perf_counter() - start:.3f}s")
         message = "Deleted Successfully!"
     except SQLAlchemyError as e:
